@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -38,7 +39,7 @@ FORCE_RUN = os.environ.get("FORCE_RUN", "") in ("1", "true", "True")
 
 SGT = timezone(timedelta(hours=8))
 CHECK_INTERVAL_DAYS = 3
-GATE_WINDOW_MINUTES = 30
+GATE_WINDOW_MINUTES = 60
 
 
 def sgt_now():
@@ -129,11 +130,12 @@ def parse_detail(gid):
 
 
 def tg_api(method, payload, timeout=30):
+    # 先检查密钥在不在：干跑模式也要验证，不然演练跑通了也证明不了密钥配对了
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        raise RuntimeError("缺少 TG_BOT_TOKEN 或 TG_CHAT_ID")
     if DRY_RUN:
         print(f"[dry-run] Telegram {method}: {json.dumps(payload, ensure_ascii=False)[:300]}")
         return {"ok": True}
-    if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        raise RuntimeError("缺少 TG_BOT_TOKEN 或 TG_CHAT_ID")
     resp = requests.post(
         f"https://api.telegram.org/bot{TG_BOT_TOKEN}/{method}",
         json=payload, timeout=timeout,
@@ -220,6 +222,20 @@ def should_run():
     return True, f"时间 {scheduled}、距上次检查已满 {CHECK_INTERVAL_DAYS} 天，开始检查"
 
 
+def fetch_one(gid):
+    """抓一个详情页。返回 (gid, 状态, game, 错误信息)，状态是 ok / 404 / fail。
+    放在线程池里跑，几个页面一起抓。"""
+    try:
+        return gid, "ok", parse_detail(gid), ""
+    except requests.HTTPError as e:
+        status = e.response.status_code if e.response is not None else None
+        if status == 404:
+            return gid, "404", None, ""
+        return gid, "fail", None, str(e)
+    except Exception as e:
+        return gid, "fail", None, str(e)
+
+
 def main():
     run, reason = should_run()
     print(reason)
@@ -254,27 +270,27 @@ def main():
     new_snapshot = []
     to_notify = []  # (game, reason)
     failed = 0
-    for gid in ids:
-        try:
-            game = parse_detail(gid)
-        except requests.HTTPError as e:
-            status = e.response.status_code if e.response is not None else None
-            if status == 404:
-                # 详情页 404：先记一条空记录，下次恢复了再通知
-                print(f"[{gid}] 详情页 404")
-                new_snapshot.append({
-                    "id": gid, "title_cn": "", "url": f"https://playzip.com/game/{gid}?l=schinese",
-                    "image": "", "size": "", "version": "",
-                    "dateModified": "", "datePublished": "", "desc_cn": "",
-                    "error": "HTTP Error 404: Not Found",
-                })
-                continue
-            print(f"[{gid}] 详情页打开失败：{e}")
-            failed += 1
+    # 几个详情页一起抓，比一个一个抓快得多；map 按原顺序返回结果
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        results = list(pool.map(fetch_one, ids))
+    for gid, status, game, err in results:
+        if status == "404":
+            # 详情页 404：先记一条空记录，下次恢复了再通知
+            print(f"[{gid}] 详情页 404")
+            new_snapshot.append({
+                "id": gid, "title_cn": "", "url": f"https://playzip.com/game/{gid}?l=schinese",
+                "image": "", "size": "", "version": "",
+                "dateModified": "", "datePublished": "", "desc_cn": "",
+                "error": "HTTP Error 404: Not Found",
+            })
             continue
-        except Exception as e:
-            print(f"[{gid}] 详情页打开失败：{e}")
+        if status == "fail":
+            print(f"[{gid}] 详情页打开失败：{err}")
             failed += 1
+            old = old_by_id.get(gid)
+            if old is not None:
+                # 打不开就保留旧记录，下次不误报“新上架”
+                new_snapshot.append(old)
             continue
 
         new_snapshot.append(game)
