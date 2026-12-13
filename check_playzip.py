@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
 PlayZip 检查脚本（GitHub Actions 运行）
-每三天检查一次中文站最新游戏列表，对比 snapshot.json，
+每天检查一次中文站最新游戏列表，对比 snapshot.json，
 新上架 / 原地更新 / 404 后恢复的游戏用 Telegram 照片消息通知。
 聊天指令（/menu、/schedule、搜游戏）由 Cloudflare Worker 处理，不在这里。
 
 触发：工作流每天在 6 个候选时间（新加坡时间 09:00、12:00、18:00、19:00、20:00、21:00）
-各跑一次；脚本自己判断现在是不是 schedule.txt 里定的时间、且距离上次检查是否已满 3 天，
+各跑一次；脚本自己判断现在是不是 schedule.txt 里定的时间、且距离上次检查是否已满 1 天，
 两个条件都满足才真正检查，否则安静退出。这样改推送时间不用改工作流文件。
 
 环境变量：
   TG_BOT_TOKEN、TG_CHAT_ID：Telegram 机器人
   DRY_RUN=1：只检查不推送、不写回（验证用）
-  FORCE_RUN=1：跳过时间和 3 天间隔的判断，直接检查
+  FORCE_RUN=1：跳过时间和 1 天间隔的判断，直接检查
 """
 
 import html
@@ -38,7 +38,7 @@ DRY_RUN = os.environ.get("DRY_RUN", "") in ("1", "true", "True")
 FORCE_RUN = os.environ.get("FORCE_RUN", "") in ("1", "true", "True")
 
 SGT = timezone(timedelta(hours=8))
-CHECK_INTERVAL_DAYS = 3
+CHECK_INTERVAL_DAYS = 1
 GATE_WINDOW_MINUTES = 60
 
 
@@ -195,7 +195,7 @@ def notify_failure(reason):
 
 
 def should_run():
-    """门禁：现在（新加坡时间）是不是定的推送时间、且距上次检查满 3 天。
+    """门禁：现在（新加坡时间）是不是定的推送时间、且距上次检查满 1 天。
     手动强制运行时跳过。返回 (是否跑, 原因说明)。"""
     if FORCE_RUN:
         return True, "手动强制运行，跳过门禁"
