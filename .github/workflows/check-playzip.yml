@@ -1,0 +1,75 @@
+# .github/workflows/check-playzip.yml
+name: Check PlayZip
+
+on:
+  schedule:
+    # 新加坡时间 09:00、12:00、18:00、19:00、20:00、21:00（UTC+8，换算成 UTC）
+    - cron: "0 1 * * *"
+    - cron: "0 4 * * *"
+    - cron: "0 10 * * *"
+    - cron: "0 11 * * *"
+    - cron: "0 12 * * *"
+    - cron: "0 13 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只检查不推送、不写回（验证用）"
+        type: boolean
+        default: false
+      force:
+        description: "跳过时间和 3 天间隔的判断，直接检查"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # 需要把更新后的快照和检查日期写回仓库
+
+concurrency:
+  group: check-playzip
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install requests
+
+      - name: Run check
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE_RUN: ${{ inputs.force }}
+        run: python check_playzip.py
+
+      - name: Commit updated snapshot.json and state.json (if changed)
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add snapshot.json state.json
+          if git diff --cached --quiet; then
+            echo "没有变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "更新游戏快照"
+          # 推送前先拉一次最新的，减少跟 Worker 那边并发修改冲突的概率
+          pushed=false
+          for i in 1 2 3; do
+            if git pull --rebase --autostash origin main && git push; then
+              pushed=true
+              break
+            fi
+            echo "推送冲突，重试第 $i 次..."
+            sleep 3
+          done
+          if [ "$pushed" = false ]; then
+            echo "推送失败，快照没有写回，请检查后手动重试"
+            exit 1
+          fi
