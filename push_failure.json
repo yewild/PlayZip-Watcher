@@ -1,1 +1,0 @@
-{"time": "2026-12-15T06:02:00+08:00", "type": "trigger_failure", "detail": "测试标记：准时触发失败（触发 GitHub 检查失败：500），今晚靠 GitHub 备用触发，可能会迟到，但不会漏", "games": []}
