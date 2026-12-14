@@ -194,6 +194,24 @@ def notify_failure(reason):
         print(f"[失败提醒发送失败] {e}")
 
 
+def notify_push_failures(games):
+    """某几款游戏的推送本身发送失败时，发一条提醒说明是哪几款。
+    这几款的快照记录不会更新（见 main），明天检查时会自动重试。"""
+    lines = [f"⚠️ PlayZip 有 {len(games)} 款游戏推送没成功，明天检查时会自动重试："]
+    for game in games:
+        lines.append(f"• {game['title_cn']}")
+    try:
+        tg_api("sendMessage", {
+            "chat_id": TG_CHAT_ID,
+            "text": "\n".join(lines),
+        })
+        print(f"[推送失败提醒已发送] {len(games)} 款")
+    except Exception as e:
+        # 提醒也发不出去（比如 Telegram 本身出问题）就只能记日志；
+        # 快照不更新这一步不受影响，明天照样会重试这几款。
+        print(f"[推送失败提醒发送失败] {e}")
+
+
 def should_run():
     """门禁：现在（新加坡时间）是不是定的推送时间、且距上次检查满 1 天。
     手动强制运行时跳过。返回 (是否跑, 原因说明)。"""
@@ -312,18 +330,39 @@ def main():
 
     if not to_notify:
         print("没有新游戏也没有更新，安静")
+    push_failed = []
     for game, why in to_notify:
-        notify_game(game, why)
+        if not notify_game(game, why):
+            push_failed.append(game)
+
+    if push_failed:
+        # 推送没成功的游戏不更新快照记录，明天检查时会被重新发现、自动重试；
+        # 成功推送的照常更新，不会因为一款失败就全部重推。
+        failed_ids = {g["id"] for g in push_failed}
+        kept_snapshot = []
+        for entry in new_snapshot:
+            if entry.get("id") not in failed_ids:
+                kept_snapshot.append(entry)
+            elif entry["id"] in old_by_id:
+                # 原地更新 / 恢复上架推送失败：保留旧记录，
+                # 明天对比时版本/大小/更新时间还是对不上，会再通知
+                kept_snapshot.append(old_by_id[entry["id"]])
+            # 新上架推送失败：不写进快照，明天还会被当成新上架再通知
+        new_snapshot = kept_snapshot
+        notify_push_failures(push_failed)
 
     if DRY_RUN:
-        print(f"[dry-run] 会通知 {len(to_notify)} 个游戏，不写回快照")
+        print(f"[dry-run] 会通知 {len(to_notify)} 个游戏"
+              f"（推送失败 {len(push_failed)} 个），不写回快照")
         return 0
 
     with open(SNAPSHOT_FILE, "w", encoding="utf-8") as f:
         json.dump(new_snapshot, f, ensure_ascii=False, indent=2)
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump({"last_check": sgt_now().strftime("%Y-%m-%d")}, f, ensure_ascii=False, indent=2)
-    print(f"快照已更新，共 {len(new_snapshot)} 个游戏，通知了 {len(to_notify)} 个")
+    print(f"快照已更新，共 {len(new_snapshot)} 个游戏，"
+          f"通知成功 {len(to_notify) - len(push_failed)} 个，"
+          f"推送失败 {len(push_failed)} 个（明天自动重试）")
     return 0
 
 
