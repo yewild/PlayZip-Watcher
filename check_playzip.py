@@ -203,9 +203,20 @@ def write_failure_marker(kind, detail, games=None):
 
 
 def clear_failure_marker():
-    """检查恢复正常就清掉标记，免得守门脚本重复叫醒。"""
+    """检查恢复正常就清掉自己留的标记，免得守门脚本重复叫醒。
+    准时触发失败的标记不清：备用触发查干净了不代表准时触发修好了，
+    留着等 Muse 处理完再清。"""
     if DRY_RUN:
         return
+    try:
+        with open(MARKER_FILE, encoding="utf-8") as f:
+            if json.load(f).get("type") == "trigger_failure":
+                print("准时触发失败标记保留，等 Muse 处理")
+                return
+    except FileNotFoundError:
+        return
+    except Exception:
+        pass  # 标记读不懂就当垃圾清掉
     try:
         os.remove(MARKER_FILE)
         print("失败标记已清除")
