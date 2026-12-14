@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       force:
-        description: "跳过时间和 3 天间隔的判断，直接检查"
+        description: "跳过门禁直接检查（手动运行已默认直接查）"
         type: boolean
         default: false
 
@@ -46,7 +46,8 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           DRY_RUN: ${{ inputs.dry_run }}
-          FORCE_RUN: ${{ inputs.force }}
+          # 手动运行就直接查，不看门禁；定时触发才过门禁
+          FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' || inputs.force }}
         run: python check_playzip.py
 
       - name: Commit updated snapshot.json and state.json (if changed)
