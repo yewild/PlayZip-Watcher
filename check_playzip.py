@@ -8,6 +8,8 @@ PlayZip 检查脚本（GitHub Actions 运行）
 触发：工作流每天在 6 个候选时间（新加坡时间 09:00、12:00、18:00、19:00、20:00、21:00）
 各跑一次；脚本自己判断 schedule.txt 里定的那个班次查过没有，没查过才真正检查，
 查过了安静退出。GitHub 迟到多久都算这个班次的，不会漏查；改推送时间不用改工作流文件。
+失败（推送失败或检查失败）不发 Telegram 提醒老大，改在仓库留 push_failure.json 标记，
+守门脚本每天瞄到标记会叫醒 Muse 处理；检查恢复正常时标记自动清除。
 
 环境变量：
   TG_BOT_TOKEN、TG_CHAT_ID：Telegram 机器人
@@ -30,6 +32,7 @@ LIST_URL = "https://playzip.com/?l=schinese&sort=latest"
 SNAPSHOT_FILE = "snapshot.json"
 SCHEDULE_FILE = "schedule.txt"
 STATE_FILE = "state.json"
+MARKER_FILE = "push_failure.json"
 UA = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"}
 
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
@@ -182,14 +185,32 @@ def notify_game(game, reason):
         return False
 
 
-def notify_failure(reason):
+def write_failure_marker(kind, detail, games=None):
+    """失败不发 Telegram 提醒老大，改在仓库留标记，
+    守门脚本每天瞄到标记会叫醒 Muse 处理，修好后汇报老大。"""
+    marker = {
+        "time": sgt_now().isoformat(timespec="seconds"),
+        "type": kind,
+        "detail": detail,
+        "games": games or [],
+    }
+    print(f"[失败标记] {kind}：{detail}")
+    if DRY_RUN:
+        print(f"[dry-run] 会写失败标记 {MARKER_FILE}，不真写")
+        return
+    with open(MARKER_FILE, "w", encoding="utf-8") as f:
+        json.dump(marker, f, ensure_ascii=False, indent=2)
+
+
+def clear_failure_marker():
+    """检查恢复正常就清掉标记，免得守门脚本重复叫醒。"""
+    if DRY_RUN:
+        return
     try:
-        tg_api("sendMessage", {
-            "chat_id": TG_CHAT_ID,
-            "text": f"⚠️ 今天的 PlayZip 检查失败了：{reason}",
-        })
-    except Exception as e:
-        print(f"[失败提醒发送失败] {e}")
+        os.remove(MARKER_FILE)
+        print("失败标记已清除")
+    except FileNotFoundError:
+        pass
 
 
 def parse_last_check(text):
@@ -255,7 +276,7 @@ def main():
     except Exception as e:
         msg = f"列表页打不开：{e}"
         print(msg)
-        notify_failure(msg)
+        write_failure_marker("check_failure", msg)
         return 1
 
     ids = []
@@ -311,11 +332,11 @@ def main():
               or game["dateModified"] != old.get("dateModified")):
             to_notify.append((game, "原地更新"))
 
-    # 大部分详情页都打不开：不更新快照，只发失败提醒
+    # 大部分详情页都打不开：不更新快照，只留失败标记
     if failed > len(ids) // 2:
         msg = f"详情页大面积打不开（{failed}/{len(ids)} 个失败），快照没更新"
         print(msg)
-        notify_failure(msg)
+        write_failure_marker("check_failure", msg)
         return 1
 
     if not to_notify:
@@ -331,7 +352,7 @@ def main():
 
     if push_failed:
         # 推送失败的游戏不更新记录：旧记录留着（新游戏就先不记），
-        # 明天检查时还会认出它没推过，自动重试；再发一条失败提醒
+        # 明天检查时还会认出它没推过，自动重试；再在仓库留失败标记
         failed_ids = {g["id"] for g in push_failed}
         kept = []
         for entry in new_snapshot:
@@ -343,8 +364,13 @@ def main():
             else:
                 kept.append(entry)
         new_snapshot = kept
-        names = "、".join(g["title_cn"] for g in push_failed)
-        notify_failure(f"有 {len(push_failed)} 个游戏推送失败（{names}），明天会自动重试")
+        write_failure_marker(
+            "push_failure",
+            f"有 {len(push_failed)} 个游戏推送失败，明天会自动重试",
+            [{"id": g["id"], "title": g["title_cn"]} for g in push_failed],
+        )
+    else:
+        clear_failure_marker()
 
     with open(SNAPSHOT_FILE, "w", encoding="utf-8") as f:
         json.dump(new_snapshot, f, ensure_ascii=False, indent=2)
