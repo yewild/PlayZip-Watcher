@@ -6,13 +6,13 @@ PlayZip 检查脚本（GitHub Actions 运行）
 聊天指令（/menu、/schedule、搜游戏）由 Cloudflare Worker 处理，不在这里。
 
 触发：工作流每天在 6 个候选时间（新加坡时间 09:00、12:00、18:00、19:00、20:00、21:00）
-各跑一次；脚本自己判断现在是不是 schedule.txt 里定的时间、且距离上次检查是否已满 1 天，
-两个条件都满足才真正检查，否则安静退出。这样改推送时间不用改工作流文件。
+各跑一次；脚本自己判断 schedule.txt 里定的那个班次查过没有，没查过才真正检查，
+查过了安静退出。GitHub 迟到多久都算这个班次的，不会漏查；改推送时间不用改工作流文件。
 
 环境变量：
   TG_BOT_TOKEN、TG_CHAT_ID：Telegram 机器人
   DRY_RUN=1：只检查不推送、不写回（验证用）
-  FORCE_RUN=1：跳过时间和 1 天间隔的判断，直接检查
+  FORCE_RUN=1：跳过门禁直接检查（手动运行时工作流自动带上）
 """
 
 import html
@@ -38,8 +38,6 @@ DRY_RUN = os.environ.get("DRY_RUN", "") in ("1", "true", "True")
 FORCE_RUN = os.environ.get("FORCE_RUN", "") in ("1", "true", "True")
 
 SGT = timezone(timedelta(hours=8))
-CHECK_INTERVAL_DAYS = 1
-GATE_WINDOW_MINUTES = 60
 
 
 def sgt_now():
@@ -194,29 +192,23 @@ def notify_failure(reason):
         print(f"[失败提醒发送失败] {e}")
 
 
-def notify_push_failures(games):
-    """某几款游戏的推送本身发送失败时，发一条提醒说明是哪几款。
-    这几款的快照记录不会更新（见 main），明天检查时会自动重试。"""
-    lines = [f"⚠️ PlayZip 有 {len(games)} 款游戏推送没成功，明天检查时会自动重试："]
-    for game in games:
-        lines.append(f"• {game['title_cn']}")
+def parse_last_check(text):
+    """state.json 里的上次检查时间。新格式带时分秒，旧格式只有日期（按当天零点算）。"""
     try:
-        tg_api("sendMessage", {
-            "chat_id": TG_CHAT_ID,
-            "text": "\n".join(lines),
-        })
-        print(f"[推送失败提醒已发送] {len(games)} 款")
-    except Exception as e:
-        # 提醒也发不出去（比如 Telegram 本身出问题）就只能记日志；
-        # 快照不更新这一步不受影响，明天照样会重试这几款。
-        print(f"[推送失败提醒发送失败] {e}")
+        dt = datetime.fromisoformat(text)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=SGT)
+    return dt
 
 
 def should_run():
-    """门禁：现在（新加坡时间）是不是定的推送时间、且距上次检查满 1 天。
-    手动强制运行时跳过。返回 (是否跑, 原因说明)。"""
+    """门禁：每天定的时间是一个班次。最近一个班次还没查过，就查；查过了就跳过。
+    GitHub 迟到多久都算这个班次的，不会因为迟到漏查；迟到过半夜补的是昨天班次，
+    今晚照常。手动运行跳过门禁。返回 (是否跑, 原因说明)。"""
     if FORCE_RUN:
-        return True, "手动强制运行，跳过门禁"
+        return True, "手动运行，跳过门禁，直接检查"
     try:
         with open(SCHEDULE_FILE, encoding="utf-8") as f:
             scheduled = f.read().strip()
@@ -225,19 +217,17 @@ def should_run():
         return False, "schedule.txt 读不到或格式不对，不检查"
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
-            last_check = json.load(f).get("last_check", "")
-        last_date = datetime.strptime(last_check, "%Y-%m-%d").date()
+            last_dt = parse_last_check(json.load(f).get("last_check", ""))
     except Exception:
-        last_date = None
+        last_dt = None
     now = sgt_now()
-    today = now.date()
-    scheduled_today = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    delta_min = (now - scheduled_today).total_seconds() / 60
-    if not (0 <= delta_min < GATE_WINDOW_MINUTES):
-        return False, f"现在是 {now.strftime('%H:%M')}，不是定的推送时间 {scheduled}（30 分钟窗口外），不检查"
-    if last_date is not None and (today - last_date).days < CHECK_INTERVAL_DAYS:
-        return False, f"上次检查是 {last_check}，还没满 {CHECK_INTERVAL_DAYS} 天，不检查"
-    return True, f"时间 {scheduled}、距上次检查已满 {CHECK_INTERVAL_DAYS} 天，开始检查"
+    slot = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if now < slot:
+        slot -= timedelta(days=1)
+    if last_dt is not None and last_dt >= slot:
+        return False, (f"{slot.strftime('%m-%d %H:%M')} 这个班次已经查过了"
+                       f"（上次 {last_dt.strftime('%m-%d %H:%M')}），不重复查")
+    return True, f"{slot.strftime('%m-%d %H:%M')} 这个班次还没查，开始检查"
 
 
 def fetch_one(gid):
@@ -335,34 +325,33 @@ def main():
         if not notify_game(game, why):
             push_failed.append(game)
 
-    if push_failed:
-        # 推送没成功的游戏不更新快照记录，明天检查时会被重新发现、自动重试；
-        # 成功推送的照常更新，不会因为一款失败就全部重推。
-        failed_ids = {g["id"] for g in push_failed}
-        kept_snapshot = []
-        for entry in new_snapshot:
-            if entry.get("id") not in failed_ids:
-                kept_snapshot.append(entry)
-            elif entry["id"] in old_by_id:
-                # 原地更新 / 恢复上架推送失败：保留旧记录，
-                # 明天对比时版本/大小/更新时间还是对不上，会再通知
-                kept_snapshot.append(old_by_id[entry["id"]])
-            # 新上架推送失败：不写进快照，明天还会被当成新上架再通知
-        new_snapshot = kept_snapshot
-        notify_push_failures(push_failed)
-
     if DRY_RUN:
-        print(f"[dry-run] 会通知 {len(to_notify)} 个游戏"
-              f"（推送失败 {len(push_failed)} 个），不写回快照")
+        print(f"[dry-run] 会通知 {len(to_notify)} 个游戏，不写回快照")
         return 0
+
+    if push_failed:
+        # 推送失败的游戏不更新记录：旧记录留着（新游戏就先不记），
+        # 明天检查时还会认出它没推过，自动重试；再发一条失败提醒
+        failed_ids = {g["id"] for g in push_failed}
+        kept = []
+        for entry in new_snapshot:
+            if entry.get("id") in failed_ids:
+                old = old_by_id.get(entry["id"])
+                if old is not None:
+                    kept.append(old)
+                # 新游戏推送失败：先不记，明天还当新游戏重试
+            else:
+                kept.append(entry)
+        new_snapshot = kept
+        names = "、".join(g["title_cn"] for g in push_failed)
+        notify_failure(f"有 {len(push_failed)} 个游戏推送失败（{names}），明天会自动重试")
 
     with open(SNAPSHOT_FILE, "w", encoding="utf-8") as f:
         json.dump(new_snapshot, f, ensure_ascii=False, indent=2)
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"last_check": sgt_now().strftime("%Y-%m-%d")}, f, ensure_ascii=False, indent=2)
-    print(f"快照已更新，共 {len(new_snapshot)} 个游戏，"
-          f"通知成功 {len(to_notify) - len(push_failed)} 个，"
-          f"推送失败 {len(push_failed)} 个（明天自动重试）")
+        json.dump({"last_check": sgt_now().isoformat(timespec="seconds")}, f, ensure_ascii=False, indent=2)
+    print(f"快照已更新，共 {len(new_snapshot)} 个游戏，通知了 {len(to_notify) - len(push_failed)} 个"
+          + (f"，{len(push_failed)} 个推送失败明天重试" if push_failed else ""))
     return 0
 
 
