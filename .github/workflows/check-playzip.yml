@@ -3,13 +3,15 @@ name: Check PlayZip
 
 on:
   schedule:
-    # 新加坡时间 09:00、12:00、18:00、19:00、20:00、21:00（UTC+8，换算成 UTC）
-    - cron: "0 1 * * *"
-    - cron: "0 4 * * *"
-    - cron: "0 10 * * *"
-    - cron: "0 11 * * *"
-    - cron: "0 12 * * *"
-    - cron: "0 13 * * *"
+    # 新加坡时间 09:07、12:07、18:07、19:07、20:07、21:07（UTC+8，换算成 UTC）
+    # 故意避开整点：GitHub 整点排队最严重，备用触发晚 7 分钟无所谓，
+    # 准时靠 Cloudflare 整点触发，这里只兜底
+    - cron: "7 1 * * *"
+    - cron: "7 4 * * *"
+    - cron: "7 10 * * *"
+    - cron: "7 11 * * *"
+    - cron: "7 12 * * *"
+    - cron: "7 13 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
