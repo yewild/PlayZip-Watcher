@@ -2,7 +2,8 @@
 """
 PlayZip 检查脚本（GitHub Actions 运行）
 每天检查一次中文站最新游戏列表，对比 snapshot.json，
-新上架 / 原地更新 / 404 后恢复的游戏用 Telegram 照片消息通知，一款一条大图卡。
+新上架 / 原地更新 / 404 后恢复的游戏用 Telegram 照片消息通知，一款一条大图卡；
+多款时大图卡静默发送，最后一条汇总消息响一次。
 聊天指令（/menu、/schedule、搜游戏）由 Cloudflare Worker 处理，不在这里。
 
 触发：工作流每天在 6 个候选时间（新加坡时间 09:07、12:07、18:07、19:07、20:07、21:07，
@@ -148,14 +149,16 @@ def tg_api(method, payload, timeout=30):
     return data
 
 
-def notify_game(game, reason):
-    """每个游戏一条照片消息：游戏名 + 一句话简介，下面一个进游戏页按钮。"""
+def notify_game(game, reason, silent=False):
+    """每个游戏一条大图照片消息：游戏名 + 一句话简介，下面一个进游戏页按钮。
+    多款时大图卡静默发送，最后一条汇总消息响一次，手机不连响十几下。"""
     caption = f"<b>{escape_html(game['title_cn'])}</b>\n{escape_html(clean_intro(game.get('desc_cn', '')))}"
     payload = {
         "chat_id": TG_CHAT_ID,
         "photo": game["image"],
         "caption": caption,
         "parse_mode": "HTML",
+        "disable_notification": silent,
         "reply_markup": {"inline_keyboard": [[
             {"text": "🎮 进游戏页", "url": game["url"]},
         ]]},
@@ -176,6 +179,7 @@ def notify_game(game, reason):
             "chat_id": TG_CHAT_ID,
             "text": f"<b>{escape_html(game['title_cn'])}</b>\n{escape_html(clean_intro(game.get('desc_cn', '')))}\n\n<a href=\"{escape_html(game['url'])}\">🎮 进游戏页</a>",
             "parse_mode": "HTML",
+            "disable_notification": silent,
             "disable_web_page_preview": False,
         })
         print(f"[已通知:文字退回] {game['id']} {game['title_cn']}（照片失败：{last_err}）")
@@ -183,6 +187,29 @@ def notify_game(game, reason):
     except Exception as e:
         print(f"[通知发送失败] {game['id']} {game['title_cn']}：{e}")
         return False
+
+
+def send_summary(games):
+    """多款大图卡静默发完后，最后一条汇总正常响一次：总款数加游戏名清单，
+    点游戏名进游戏页。汇总失败不连累已发的大图卡，只留失败标记。"""
+    lines = [f"🎮 <b>今日更新 {len(games)} 款</b>，大图卡在上面"]
+    for idx, game in enumerate(games, 1):
+        lines.append(f"{idx}. <a href=\"{escape_html(game['url'])}\">"
+                     f"{escape_html(game['title_cn'])}</a>")
+    for _ in range(2):
+        try:
+            tg_api("sendMessage", {
+                "chat_id": TG_CHAT_ID,
+                "text": "\n".join(lines),
+                "parse_mode": "HTML",
+                "link_preview_options": {"is_disabled": True},
+            })
+            print(f"[汇总已发送] {len(games)} 款")
+            return True
+        except Exception as e:
+            print(f"[汇总发送失败，重试] {e}")
+            time.sleep(3)
+    return False
 
 
 def write_failure_marker(kind, detail, games=None):
@@ -353,9 +380,14 @@ def main():
     if not to_notify:
         print("没有新游戏也没有更新，安静")
     push_failed = []
+    sent = []
+    silent = len(to_notify) > 1  # 多款大图卡静默发，汇总响一次；单款照常响
     for game, why in to_notify:
-        if not notify_game(game, why):
+        if notify_game(game, why, silent=silent):
+            sent.append(game)
+        else:
             push_failed.append(game)
+    summary_failed = silent and sent and not send_summary(sent)
 
     if DRY_RUN:
         print(f"[dry-run] 会通知 {len(to_notify)} 个游戏，不写回快照")
@@ -379,6 +411,12 @@ def main():
             "push_failure",
             f"有 {len(push_failed)} 个游戏推送失败，明天会自动重试",
             [{"id": g["id"], "title": g["title_cn"]} for g in push_failed],
+        )
+    elif summary_failed:
+        write_failure_marker(
+            "push_failure",
+            "大图卡已静默发出，但汇总消息发送失败，老大今天可能没收到提醒响",
+            [{"id": g["id"], "title": g["title_cn"]} for g in sent],
         )
     else:
         clear_failure_marker()
