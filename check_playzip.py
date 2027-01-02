@@ -2,8 +2,7 @@
 """
 PlayZip 检查脚本（GitHub Actions 运行）
 每天检查一次中文站最新游戏列表，对比 snapshot.json，
-新上架 / 原地更新 / 404 后恢复的游戏用 Telegram 照片消息通知：
-只有一款时单张大图卡；多款时封面拼成一张图合并成一条，配文清单点游戏名进游戏页。
+新上架 / 原地更新 / 404 后恢复的游戏用 Telegram 照片消息通知，一款一条大图卡。
 聊天指令（/menu、/schedule、搜游戏）由 Cloudflare Worker 处理，不在这里。
 
 触发：工作流每天在 6 个候选时间（新加坡时间 09:07、12:07、18:07、19:07、20:07、21:07，
@@ -19,9 +18,7 @@ PlayZip 检查脚本（GitHub Actions 运行）
 """
 
 import html
-import io
 import json
-import math
 import os
 import re
 import sys
@@ -185,155 +182,6 @@ def notify_game(game, reason):
         return True
     except Exception as e:
         print(f"[通知发送失败] {game['id']} {game['title_cn']}：{e}")
-        return False
-
-
-def digest_caption(games, total=None, part=None, parts=None):
-    """合并消息的配文：编号清单，游戏名带链接点进游戏页。
-    Telegram 配文上限 1024 字（按解析后文字算），简介逐档截短保底不超；
-    实在装不下就连游戏名一起截，链接不受影响。分多条时标题标总款数和第几条。"""
-    total = total or len(games)
-    part_mark = f"（{part}/{parts}）" if parts and parts > 1 else ""
-    header_plain = f"🎮 今日更新 {total} 款{part_mark}，点游戏名进游戏页"
-    for limit in (90, 60, 40, 25, 0):
-        lines = [f"🎮 <b>今日更新 {total} 款{part_mark}</b>，点游戏名进游戏页"]
-        plain_len = len(header_plain)
-        for i, game in enumerate(games, 1):
-            intro = clean_intro(game.get("desc_cn", ""), limit) if limit else ""
-            plain_len += len(f"\n{i}. {game['title_cn']}") + (len(f" — {intro}") if intro else 0)
-            line = f'{i}. <a href="{escape_html(game["url"])}"><b>{escape_html(game["title_cn"])}</b></a>'
-            if intro:
-                line += f" — {escape_html(intro)}"
-            lines.append(line)
-        if plain_len <= 1000:
-            return "\n".join(lines)
-    # 游戏名本身就超长时的保底：截名保链接
-    budget = max(10, (1000 - len(header_plain)) // len(games) - 5)
-    lines = [f"🎮 <b>今日更新 {total} 款{part_mark}</b>，点游戏名进游戏页"]
-    for i, game in enumerate(games, 1):
-        title = game["title_cn"]
-        if len(title) > budget:
-            title = title[:budget] + "…"
-        lines.append(f'{i}. <a href="{escape_html(game["url"])}"><b>{escape_html(title)}</b></a>')
-    return "\n".join(lines)
-
-
-def build_collage(games):
-    """把封面拼成一张网格图，左上角编号与配文清单对应。
-    单张封面下载失败就留灰格子，不拖垮整条；全部失败返回 None 走文字退回。"""
-    from PIL import Image, ImageDraw, ImageFont
-
-    # 列数越少每张封面在手机上越大：2-3 款单列全宽，4 款以上两列（九宫格三列太小）
-    cols = 1 if len(games) <= 3 else 2
-    rows = math.ceil(len(games) / cols)
-    cell_w, cell_h, gap = 616, 353, 6
-    canvas = Image.new("RGB", (cols * cell_w + (cols + 1) * gap,
-                               rows * cell_h + (rows + 1) * gap), (24, 24, 24))
-    draw = ImageDraw.Draw(canvas)
-    try:
-        font = ImageFont.truetype("DejaVuSans-Bold.ttf", 40)
-    except Exception:
-        try:
-            font = ImageFont.load_default(size=40)
-        except Exception:
-            font = ImageFont.load_default()
-    ok = 0
-    for idx, game in enumerate(games):
-        x = gap + (idx % cols) * (cell_w + gap)
-        y = gap + (idx // cols) * (cell_h + gap)
-        if cols == 2 and idx == len(games) - 1 and len(games) % 2 == 1:
-            x = (canvas.width - cell_w) // 2  # 最后一张单数居中，不留半边空
-        img = None
-        if game.get("image"):
-            try:
-                resp = requests.get(game["image"], headers=UA, timeout=15)
-                resp.raise_for_status()
-                img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-            except Exception as e:
-                print(f"[封面下载失败] {game['id']} {game['title_cn']}：{e}")
-        if img is None:
-            img = Image.new("RGB", (cell_w, cell_h), (45, 45, 45))
-        else:
-            ok += 1
-            # 中心裁到封面比例再缩放，不拉变形
-            ratio = cell_w / cell_h
-            w, h = img.size
-            if w / h > ratio:
-                new_w = int(h * ratio)
-                img = img.crop(((w - new_w) // 2, 0, (w - new_w) // 2 + new_w, h))
-            else:
-                new_h = int(w / ratio)
-                img = img.crop((0, (h - new_h) // 2, w, (h - new_h) // 2 + new_h))
-            img = img.resize((cell_w, cell_h), Image.LANCZOS)
-        canvas.paste(img, (x, y))
-        label = str(idx + 1)
-        draw.rounded_rectangle([x + 10, y + 10, x + 82, y + 70], radius=12,
-                               fill=(20, 20, 20), outline=(255, 255, 255), width=3)
-        box = draw.textbbox((0, 0), label, font=font)
-        draw.text((x + 46 - (box[2] - box[0]) / 2 - box[0],
-                   y + 40 - (box[3] - box[1]) / 2 - box[1]),
-                  label, font=font, fill=(255, 255, 255))
-    if not ok:
-        return None
-    buf = io.BytesIO()
-    canvas.save(buf, "JPEG", quality=90)
-    return buf.getvalue()
-
-
-def tg_send_photo(photo_bytes, caption):
-    """上传本地拼图发照片消息（sendPhoto 的文件上传形式）。"""
-    if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        raise RuntimeError("缺少 TG_BOT_TOKEN 或 TG_CHAT_ID")
-    if DRY_RUN:
-        print(f"[dry-run] Telegram sendPhoto 拼图 {len(photo_bytes)} 字节，配文 {len(caption)} 字")
-        return {"ok": True}
-    resp = requests.post(
-        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
-        data={"chat_id": TG_CHAT_ID, "caption": caption, "parse_mode": "HTML"},
-        files={"photo": ("digest.jpg", photo_bytes, "image/jpeg")},
-        timeout=60,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    if not data.get("ok"):
-        raise RuntimeError(f"Telegram sendPhoto 返回 ok:false：{data}")
-    return data
-
-
-def notify_digest(items, total=None, part=None, parts=None):
-    """多款游戏合并一条：拼图 + 编号清单，点游戏名进游戏页，不挂按钮。
-    整条成功才算通知到；拼图或发送失败退回纯文字清单，保证通知不丢。"""
-    games = [g for g, _ in items]
-    caption = digest_caption(games, total=total, part=part, parts=parts)
-    collage = None
-    try:
-        collage = build_collage(games)
-    except Exception as e:
-        print(f"[拼图失败，退回文字] {e}")
-    last_err = None
-    if collage:
-        for _ in range(2):
-            try:
-                tg_send_photo(collage, caption)
-                for game, why in items:
-                    print(f"[已通知:{why}] {game['id']} {game['title_cn']}（合并一条）")
-                return True
-            except Exception as e:
-                last_err = e
-                print(f"[合并照片发送失败，重试] {e}")
-                time.sleep(3)
-    try:
-        tg_api("sendMessage", {
-            "chat_id": TG_CHAT_ID,
-            "text": caption,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        })
-        for game, why in items:
-            print(f"[已通知:{why}] {game['id']} {game['title_cn']}（合并文字退回）")
-        return True
-    except Exception as e:
-        print(f"[合并通知发送失败] {e}（照片错误：{last_err}）")
         return False
 
 
@@ -505,18 +353,9 @@ def main():
     if not to_notify:
         print("没有新游戏也没有更新，安静")
     push_failed = []
-    if len(to_notify) == 1:
-        game, why = to_notify[0]
+    for game, why in to_notify:
         if not notify_game(game, why):
             push_failed.append(game)
-    elif to_notify:
-        # 多款合并一条，每条最多 9 款拼九宫格；超过就分条并均衡分（如 12 款分 6+6）
-        chunk_count = math.ceil(len(to_notify) / 9)
-        per = math.ceil(len(to_notify) / chunk_count)
-        chunks = [to_notify[start:start + per] for start in range(0, len(to_notify), per)]
-        for idx, chunk in enumerate(chunks, 1):
-            if not notify_digest(chunk, total=len(to_notify), part=idx, parts=len(chunks)):
-                push_failed.extend(g for g, _ in chunk)
 
     if DRY_RUN:
         print(f"[dry-run] 会通知 {len(to_notify)} 个游戏，不写回快照")
