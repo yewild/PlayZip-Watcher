@@ -188,13 +188,15 @@ def notify_game(game, reason):
         return False
 
 
-def digest_caption(games):
+def digest_caption(games, total=None, part=None, parts=None):
     """合并消息的配文：编号清单，游戏名带链接点进游戏页。
     Telegram 配文上限 1024 字（按解析后文字算），简介逐档截短保底不超；
-    实在装不下就连游戏名一起截，链接不受影响。"""
-    header_plain = f"🎮 今日更新 {len(games)} 款，点游戏名进游戏页"
+    实在装不下就连游戏名一起截，链接不受影响。分多条时标题标总款数和第几条。"""
+    total = total or len(games)
+    part_mark = f"（{part}/{parts}）" if parts and parts > 1 else ""
+    header_plain = f"🎮 今日更新 {total} 款{part_mark}，点游戏名进游戏页"
     for limit in (90, 60, 40, 25, 0):
-        lines = [f"🎮 <b>今日更新 {len(games)} 款</b>，点游戏名进游戏页"]
+        lines = [f"🎮 <b>今日更新 {total} 款{part_mark}</b>，点游戏名进游戏页"]
         plain_len = len(header_plain)
         for i, game in enumerate(games, 1):
             intro = clean_intro(game.get("desc_cn", ""), limit) if limit else ""
@@ -207,7 +209,7 @@ def digest_caption(games):
             return "\n".join(lines)
     # 游戏名本身就超长时的保底：截名保链接
     budget = max(10, (1000 - len(header_plain)) // len(games) - 5)
-    lines = [f"🎮 <b>今日更新 {len(games)} 款</b>，点游戏名进游戏页"]
+    lines = [f"🎮 <b>今日更新 {total} 款{part_mark}</b>，点游戏名进游戏页"]
     for i, game in enumerate(games, 1):
         title = game["title_cn"]
         if len(title) > budget:
@@ -295,11 +297,11 @@ def tg_send_photo(photo_bytes, caption):
     return data
 
 
-def notify_digest(items):
+def notify_digest(items, total=None, part=None, parts=None):
     """多款游戏合并一条：拼图 + 编号清单，点游戏名进游戏页，不挂按钮。
     整条成功才算通知到；拼图或发送失败退回纯文字清单，保证通知不丢。"""
     games = [g for g, _ in items]
-    caption = digest_caption(games)
+    caption = digest_caption(games, total=total, part=part, parts=parts)
     collage = None
     try:
         collage = build_collage(games)
@@ -505,12 +507,12 @@ def main():
         if not notify_game(game, why):
             push_failed.append(game)
     elif to_notify:
-        # 多款合并一条；超过 15 款分两条上下均衡分，拼图和配文都看得清
-        chunk_count = math.ceil(len(to_notify) / 15)
+        # 多款合并一条，每条最多 9 款拼九宫格；超过就分条并均衡分（如 12 款分 6+6）
+        chunk_count = math.ceil(len(to_notify) / 9)
         per = math.ceil(len(to_notify) / chunk_count)
-        for start in range(0, len(to_notify), per):
-            chunk = to_notify[start:start + per]
-            if not notify_digest(chunk):
+        chunks = [to_notify[start:start + per] for start in range(0, len(to_notify), per)]
+        for idx, chunk in enumerate(chunks, 1):
+            if not notify_digest(chunk, total=len(to_notify), part=idx, parts=len(chunks)):
                 push_failed.extend(g for g, _ in chunk)
 
     if DRY_RUN:
