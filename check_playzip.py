@@ -223,23 +223,26 @@ def build_collage(games):
     单张封面下载失败就留灰格子，不拖垮整条；全部失败返回 None 走文字退回。"""
     from PIL import Image, ImageDraw, ImageFont
 
-    cols = 2 if len(games) <= 4 else 3
+    # 列数越少每张封面在手机上越大：2-3 款单列全宽，4 款以上两列（九宫格三列太小）
+    cols = 1 if len(games) <= 3 else 2
     rows = math.ceil(len(games) / cols)
-    cell_w, cell_h, gap = 400, 229, 4
+    cell_w, cell_h, gap = 616, 353, 6
     canvas = Image.new("RGB", (cols * cell_w + (cols + 1) * gap,
                                rows * cell_h + (rows + 1) * gap), (24, 24, 24))
     draw = ImageDraw.Draw(canvas)
     try:
-        font = ImageFont.truetype("DejaVuSans-Bold.ttf", 28)
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", 40)
     except Exception:
         try:
-            font = ImageFont.load_default(size=28)
+            font = ImageFont.load_default(size=40)
         except Exception:
             font = ImageFont.load_default()
     ok = 0
     for idx, game in enumerate(games):
         x = gap + (idx % cols) * (cell_w + gap)
         y = gap + (idx // cols) * (cell_h + gap)
+        if cols == 2 and idx == len(games) - 1 and len(games) % 2 == 1:
+            x = (canvas.width - cell_w) // 2  # 最后一张单数居中，不留半边空
         img = None
         if game.get("image"):
             try:
@@ -264,16 +267,16 @@ def build_collage(games):
             img = img.resize((cell_w, cell_h), Image.LANCZOS)
         canvas.paste(img, (x, y))
         label = str(idx + 1)
-        draw.rounded_rectangle([x + 8, y + 8, x + 56, y + 48], radius=10,
-                               fill=(20, 20, 20), outline=(255, 255, 255), width=2)
+        draw.rounded_rectangle([x + 10, y + 10, x + 82, y + 70], radius=12,
+                               fill=(20, 20, 20), outline=(255, 255, 255), width=3)
         box = draw.textbbox((0, 0), label, font=font)
-        draw.text((x + 32 - (box[2] - box[0]) / 2 - box[0],
-                   y + 28 - (box[3] - box[1]) / 2 - box[1]),
+        draw.text((x + 46 - (box[2] - box[0]) / 2 - box[0],
+                   y + 40 - (box[3] - box[1]) / 2 - box[1]),
                   label, font=font, fill=(255, 255, 255))
     if not ok:
         return None
     buf = io.BytesIO()
-    canvas.save(buf, "JPEG", quality=85)
+    canvas.save(buf, "JPEG", quality=90)
     return buf.getvalue()
 
 
